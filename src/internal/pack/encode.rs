@@ -259,6 +259,64 @@ fn cheap_similar(a: &[u8], b: &[u8]) -> bool {
     calc_hash(&a[..k]) == calc_hash(&b[..k])
 }
 
+#[derive(Default)]
+struct EntryBuckets {
+    commits: Vec<MetaAttached<Entry, EntryMeta>>,
+    trees: Vec<MetaAttached<Entry, EntryMeta>>,
+    blobs: Vec<MetaAttached<Entry, EntryMeta>>,
+    tags: Vec<MetaAttached<Entry, EntryMeta>>,
+}
+
+fn push_entry_to_bucket(
+    buckets: &mut EntryBuckets,
+    entry: MetaAttached<Entry, EntryMeta>,
+) -> Result<(), GitError> {
+    match entry.inner.obj_type {
+        ObjectType::Commit => buckets.commits.push(entry),
+        ObjectType::Tree => buckets.trees.push(entry),
+        ObjectType::Blob => buckets.blobs.push(entry),
+        ObjectType::Tag => buckets.tags.push(entry),
+        _ => {
+            return Err(GitError::PackEncodeError(format!(
+                "object type `{}` is not supported by delta-window pack encoding",
+                entry.inner.obj_type
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn sort_entry_buckets(buckets: &mut EntryBuckets) {
+    buckets.commits.sort_by(magic_sort);
+    buckets.trees.sort_by(magic_sort);
+    buckets.blobs.sort_by(magic_sort);
+    buckets.tags.sort_by(magic_sort);
+}
+
+async fn collect_entry_buckets(
+    mut entry_rx: mpsc::Receiver<MetaAttached<Entry, EntryMeta>>,
+) -> Result<EntryBuckets, GitError> {
+    let mut buckets = EntryBuckets::default();
+    while let Some(entry) = entry_rx.recv().await {
+        push_entry_to_bucket(&mut buckets, entry)?;
+    }
+    Ok(buckets)
+}
+
+fn encode_entry_bucket(
+    bucket: Vec<MetaAttached<Entry, EntryMeta>>,
+    enable_zstdelta: bool,
+) -> Result<Vec<(Vec<u8>, IndexEntry)>, GitError> {
+    PackEncoder::try_as_offset_delta(
+        bucket
+            .into_iter()
+            .map(|entry_with_meta| entry_with_meta.inner)
+            .collect(),
+        10,
+        enable_zstdelta,
+    )
+}
+
 impl PackEncoder {
     pub fn new(object_number: usize, window_size: usize, sender: mpsc::Sender<Vec<u8>>) -> Self {
         PackEncoder {
@@ -344,7 +402,7 @@ impl PackEncoder {
     ///   https://github.com/git/git/blob/master/Documentation/technical/pack-heuristics.adoc
     async fn inner_encode(
         &mut self,
-        mut entry_rx: mpsc::Receiver<MetaAttached<Entry, EntryMeta>>,
+        entry_rx: mpsc::Receiver<MetaAttached<Entry, EntryMeta>>,
         enable_zstdelta: bool,
     ) -> Result<(), GitError> {
         let head = encode_header(self.object_number);
@@ -358,86 +416,30 @@ impl PackEncoder {
             ));
         }
 
-        let mut commits: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        let mut trees: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        let mut blobs: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        let mut tags: Vec<MetaAttached<Entry, EntryMeta>> = Vec::new();
-        while let Some(entry) = entry_rx.recv().await {
-            match entry.inner.obj_type {
-                ObjectType::Commit => {
-                    commits.push(entry);
-                }
-                ObjectType::Tree => {
-                    trees.push(entry);
-                }
-                ObjectType::Blob => {
-                    blobs.push(entry);
-                }
-                ObjectType::Tag => {
-                    tags.push(entry);
-                }
-                _ => {
-                    return Err(GitError::PackEncodeError(format!(
-                        "object type `{}` is not supported by delta-window pack encoding",
-                        entry.inner.obj_type
-                    )));
-                }
-            }
-        }
+        let mut buckets = collect_entry_buckets(entry_rx).await?;
 
-        commits.sort_by(magic_sort);
-        trees.sort_by(magic_sort);
-        blobs.sort_by(magic_sort);
-        tags.sort_by(magic_sort);
+        sort_entry_buckets(&mut buckets);
         tracing::info!(
             "numbers :  commits: {:?} trees: {:?} blobs:{:?} tag :{:?}",
-            commits.len(),
-            trees.len(),
-            blobs.len(),
-            tags.len()
+            buckets.commits.len(),
+            buckets.trees.len(),
+            buckets.blobs.len(),
+            buckets.tags.len()
         );
+
+        let EntryBuckets {
+            commits,
+            trees,
+            blobs,
+            tags,
+        } = buckets;
 
         // parallel encoding vec with different object_type
         let (commit_results, tree_results, blob_results, tag_results) = tokio::try_join!(
-            tokio::task::spawn_blocking(move || {
-                Self::try_as_offset_delta(
-                    commits
-                        .into_iter()
-                        .map(|entry_with_meta| entry_with_meta.inner)
-                        .collect(),
-                    10,
-                    enable_zstdelta,
-                )
-            }),
-            tokio::task::spawn_blocking(move || {
-                Self::try_as_offset_delta(
-                    trees
-                        .into_iter()
-                        .map(|entry_with_meta| entry_with_meta.inner)
-                        .collect(),
-                    10,
-                    enable_zstdelta,
-                )
-            }),
-            tokio::task::spawn_blocking(move || {
-                Self::try_as_offset_delta(
-                    blobs
-                        .into_iter()
-                        .map(|entry_with_meta| entry_with_meta.inner)
-                        .collect(),
-                    10,
-                    enable_zstdelta,
-                )
-            }),
-            tokio::task::spawn_blocking(move || {
-                Self::try_as_offset_delta(
-                    tags.into_iter()
-                        .map(|entry_with_meta| entry_with_meta.inner)
-                        .collect(),
-                    10,
-                    enable_zstdelta,
-                )
-            }),
+            tokio::task::spawn_blocking(move || encode_entry_bucket(commits, enable_zstdelta)),
+            tokio::task::spawn_blocking(move || encode_entry_bucket(trees, enable_zstdelta)),
+            tokio::task::spawn_blocking(move || encode_entry_bucket(blobs, enable_zstdelta)),
+            tokio::task::spawn_blocking(move || encode_entry_bucket(tags, enable_zstdelta)),
         )
         .map_err(|e| GitError::PackEncodeError(format!("Task join error: {e}")))?;
 
@@ -786,6 +788,143 @@ mod tests {
         tracing::debug!("start check format");
         p.decode(&mut reader, |_| {}, None::<fn(ObjectHash)>)
             .expect("pack file format error");
+    }
+
+    fn test_entry(obj_type: ObjectType, data: &[u8]) -> Entry {
+        Entry {
+            obj_type,
+            data: data.to_vec(),
+            hash: ObjectHash::new(data),
+            chain_len: 0,
+        }
+    }
+
+    fn meta_entry(obj_type: ObjectType, data: &[u8]) -> MetaAttached<Entry, EntryMeta> {
+        MetaAttached {
+            inner: test_entry(obj_type, data),
+            meta: EntryMeta::new(),
+        }
+    }
+
+    fn meta_entry_with_path(
+        obj_type: ObjectType,
+        data: &[u8],
+        path: &str,
+    ) -> MetaAttached<Entry, EntryMeta> {
+        MetaAttached {
+            inner: test_entry(obj_type, data),
+            meta: EntryMeta {
+                file_path: Some(path.to_string()),
+                ..EntryMeta::new()
+            },
+        }
+    }
+
+    #[test]
+    fn test_push_entry_to_bucket_classifies_supported_pack_types() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut buckets = EntryBuckets::default();
+
+        push_entry_to_bucket(&mut buckets, meta_entry(ObjectType::Commit, b"commit"))
+            .expect("commit bucket");
+        push_entry_to_bucket(&mut buckets, meta_entry(ObjectType::Tree, b"tree"))
+            .expect("tree bucket");
+        push_entry_to_bucket(&mut buckets, meta_entry(ObjectType::Blob, b"blob"))
+            .expect("blob bucket");
+        push_entry_to_bucket(&mut buckets, meta_entry(ObjectType::Tag, b"tag"))
+            .expect("tag bucket");
+
+        assert_eq!(buckets.commits.len(), 1);
+        assert_eq!(buckets.trees.len(), 1);
+        assert_eq!(buckets.blobs.len(), 1);
+        assert_eq!(buckets.tags.len(), 1);
+
+        let err = push_entry_to_bucket(&mut buckets, meta_entry(ObjectType::Task, b"task"))
+            .expect_err("AI object types are not valid pack entries");
+        assert!(matches!(err, GitError::PackEncodeError(_)));
+    }
+
+    #[test]
+    fn test_sort_entry_buckets_uses_pack_magic_sort() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut buckets = EntryBuckets::default();
+
+        push_entry_to_bucket(
+            &mut buckets,
+            meta_entry_with_path(ObjectType::Blob, b"b10", "src/file10.txt"),
+        )
+        .expect("first blob");
+        push_entry_to_bucket(
+            &mut buckets,
+            meta_entry_with_path(ObjectType::Blob, b"b2", "src/file2.txt"),
+        )
+        .expect("second blob");
+        push_entry_to_bucket(
+            &mut buckets,
+            meta_entry_with_path(ObjectType::Blob, b"root", "README.md"),
+        )
+        .expect("third blob");
+
+        sort_entry_buckets(&mut buckets);
+
+        let sorted_paths = buckets
+            .blobs
+            .iter()
+            .map(|entry| entry.meta.file_path.as_deref().expect("path"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sorted_paths,
+            vec!["README.md", "src/file2.txt", "src/file10.txt"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_collect_entry_buckets_reads_channel_until_closed() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let (entry_tx, entry_rx) = mpsc::channel(4);
+
+        entry_tx
+            .send(meta_entry(ObjectType::Commit, b"commit"))
+            .await
+            .expect("send commit");
+        entry_tx
+            .send(meta_entry(ObjectType::Blob, b"blob"))
+            .await
+            .expect("send blob");
+        drop(entry_tx);
+
+        let buckets = collect_entry_buckets(entry_rx)
+            .await
+            .expect("collect buckets");
+
+        assert_eq!(buckets.commits.len(), 1);
+        assert_eq!(buckets.blobs.len(), 1);
+        assert!(buckets.trees.is_empty());
+        assert!(buckets.tags.is_empty());
+    }
+
+    #[test]
+    fn test_encode_entry_bucket_preserves_one_result_per_entry() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let entries = vec![
+            meta_entry(ObjectType::Blob, b"first blob"),
+            meta_entry(ObjectType::Blob, b"second blob"),
+        ];
+        let expected_hashes = entries
+            .iter()
+            .map(|entry| entry.inner.hash)
+            .collect::<Vec<_>>();
+
+        let encoded = encode_entry_bucket(entries, false).expect("encode bucket");
+
+        assert_eq!(encoded.len(), expected_hashes.len());
+        assert_eq!(
+            encoded
+                .iter()
+                .map(|(_, index_entry)| index_entry.hash)
+                .collect::<Vec<_>>(),
+            expected_hashes
+        );
     }
 
     #[tokio::test]
